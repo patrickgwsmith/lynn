@@ -230,8 +230,8 @@ fn run_with(
         };
         let prompt = format!(
             "Task: {task}\nWorkspace: {}\n{access_instruction}\n{}\nShared session:\n{context}\nPrior tool results:\n{observations}\n{next_step}\n{reply_instruction}",
-            agent_cli::MESSAGE_CITATION_INSTRUCTION,
-            root.display()
+            root.display(),
+            agent_cli::MESSAGE_CITATION_INSTRUCTION
         );
         let step = respond(mode, &prompt)?;
         if std::env::var_os("LYNN_FM_DEBUG").is_some() {
@@ -331,7 +331,8 @@ fn respond_text(prompt: &str) -> Result<String, String> {
 }
 
 fn respond(schema: &Path, prompt: &str) -> Result<Value, String> {
-    let mut child = Command::new("/usr/bin/fm")
+    let mut command = Command::new("/usr/bin/fm");
+    command
         .args([
             "respond",
             "--no-stream",
@@ -339,20 +340,8 @@ fn respond(schema: &Path, prompt: &str) -> Result<Value, String> {
             INSTRUCTIONS,
             "--schema",
         ])
-        .arg(schema)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("start fm: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(prompt.as_bytes())
-            .map_err(|e| format!("prompt fm: {e}"))?;
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("wait for fm: {e}"))?;
+        .arg(schema);
+    let output = agent_cli::run_with_input(command, "fm", prompt.to_owned())?;
     if !output.status.success() {
         return Err(format!(
             "fm: {}",
@@ -507,6 +496,13 @@ mod tests {
             AgentAccess::ReadOnly,
             |mode, prompt| {
                 modes.push(mode);
+                if modes.len() == 1 {
+                    assert!(prompt.contains(&format!("Workspace: {}\n", root.display())));
+                    assert!(prompt.contains(&format!(
+                        "\n{}\n",
+                        crate::agent_cli::MESSAGE_CITATION_INSTRUCTION
+                    )));
+                }
                 match modes.len() {
                     1 | 2 => Ok(json!({"action":"list", "path":".", "text":""})),
                     3 => {

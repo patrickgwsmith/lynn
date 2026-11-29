@@ -224,6 +224,22 @@ impl AgentModel {
             _ => None,
         }
     }
+
+    pub fn supports_live(self) -> bool {
+        matches!(
+            self,
+            Self::Claude
+                | Self::Fable
+                | Self::Opus
+                | Self::Sonnet
+                | Self::Haiku
+                | Self::Codex
+                | Self::Astra
+                | Self::Sol
+                | Self::Luna
+                | Self::Terra
+        )
+    }
 }
 
 pub struct LiveCommand {
@@ -619,21 +635,10 @@ pub fn agents(task: &str, models: Vec<AgentModel>, options: AgentOptions) -> Inp
 fn live_agent_request(line: &str) -> Option<(AgentModel, &str)> {
     let (selector, task) = line.split_once(char::is_whitespace)?;
     let model = AgentModel::parse(selector.strip_suffix("?!")?)?;
-    matches!(
-        model,
-        AgentModel::Claude
-            | AgentModel::Fable
-            | AgentModel::Opus
-            | AgentModel::Sonnet
-            | AgentModel::Haiku
-            | AgentModel::Codex
-            | AgentModel::Astra
-            | AgentModel::Sol
-            | AgentModel::Luna
-            | AgentModel::Terra
-    )
-    .then_some((model, task.trim()))
-    .filter(|(_, task)| !task.is_empty())
+    model
+        .supports_live()
+        .then_some((model, task.trim()))
+        .filter(|(_, task)| !task.is_empty())
 }
 
 fn agent_request(line: &str) -> Option<(AgentModel, AgentAccess, &str)> {

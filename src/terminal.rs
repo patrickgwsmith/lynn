@@ -1246,23 +1246,25 @@ fn agent_selector_kind(selector: &str) -> Option<SelectorKind> {
     if crate::session::AgentModel::from_emoji(selector).is_some() {
         return Some(SelectorKind::ReadOnlyAgent);
     }
-    for (suffix, kind) in [
-        ("?!", SelectorKind::ReadWriteAgent),
-        ("!!!", SelectorKind::ReadWriteAgent),
-        ("!!", SelectorKind::ReadWriteAgent),
-        ("???", SelectorKind::ReadOnlyAgent),
-        ("??", SelectorKind::ReadOnlyAgent),
-        ("?", SelectorKind::ReadOnlyAgent),
-    ] {
-        if selector.strip_suffix(suffix).is_some_and(models) {
-            return Some(kind);
-        }
-    }
     if selector
-        .strip_suffix('!')
-        .is_some_and(crate::session::is_agent_model)
+        .strip_suffix("?!")
+        .and_then(crate::session::AgentModel::parse)
+        .is_some_and(crate::session::AgentModel::supports_live)
     {
         return Some(SelectorKind::ReadWriteAgent);
+    }
+    for suffix in ["!!!", "!!", "!"] {
+        if selector
+            .strip_suffix(suffix)
+            .is_some_and(crate::session::is_agent_model)
+        {
+            return Some(SelectorKind::ReadWriteAgent);
+        }
+    }
+    for suffix in ["???", "??", "?"] {
+        if selector.strip_suffix(suffix).is_some_and(models) {
+            return Some(SelectorKind::ReadOnlyAgent);
+        }
     }
     match crate::session::pi_model_selector(selector) {
         Some((_, "?")) => Some(SelectorKind::ReadOnlyAgent),
@@ -1884,6 +1886,10 @@ mod tests {
             selector_highlight("opus!! change"),
             Some((0, 6, SelectorKind::ReadWriteAgent))
         );
+        assert_eq!(selector_highlight("opus/luna!! change"), None);
+        assert_eq!(selector_highlight("opus/luna!!! change"), None);
+        assert_eq!(selector_highlight("opus/luna?! change"), None);
+        assert_eq!(selector_highlight("fm?! change"), None);
         assert_eq!(selector_highlight("echo opus/luna?"), None);
         assert_eq!(selector_highlight("+bash! echo hi"), None);
         for emoji in ["🎵", "🎶", "🥧", "🍎"] {

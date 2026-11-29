@@ -654,7 +654,7 @@ fn execute_pipeline(
                 let old = std::env::current_dir().map_err(|e| e.to_string())?;
                 std::env::set_current_dir(&target).map_err(|e| format!("cd: {target}: {e}"))?;
                 std::env::set_var("OLDPWD", old);
-                std::env::set_var("PWD", std::env::current_dir().unwrap());
+                std::env::set_var("PWD", std::env::current_dir().map_err(|e| e.to_string())?);
                 return Ok(Outcome::Status(0));
             }
             "exit" => {

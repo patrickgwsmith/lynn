@@ -2135,15 +2135,53 @@ fn live_current_text(live: &LiveCommand) -> String {
 }
 
 fn diff_lines(previous: &str, current: &str, mode: DiffMode) -> String {
-    let old: Vec<_> = previous.lines().collect();
-    let new: Vec<_> = current.lines().collect();
-    let mut common = vec![vec![0; new.len() + 1]; old.len() + 1];
+    let old_all: Vec<_> = previous.lines().collect();
+    let new_all: Vec<_> = current.lines().collect();
+    let prefix = old_all
+        .iter()
+        .zip(&new_all)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_rest = &old_all[prefix..];
+    let new_rest = &new_all[prefix..];
+    let suffix = old_rest
+        .iter()
+        .rev()
+        .zip(new_rest.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old = &old_rest[..old_rest.len() - suffix];
+    let new = &new_rest[..new_rest.len() - suffix];
+    if old.is_empty() && new.is_empty() {
+        return String::new();
+    }
+    if old.is_empty() {
+        return new
+            .iter()
+            .map(|line| format!("+{line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    if new.is_empty() {
+        return if mode == DiffMode::AddedAndRemoved {
+            old.iter()
+                .map(|line| format!("-{line}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            String::new()
+        };
+    }
+    let stride = new.len() + 1;
+    let mut common = vec![0u32; (old.len() + 1) * stride];
     for i in (0..old.len()).rev() {
+        let row = i * stride;
+        let next_row = (i + 1) * stride;
         for j in (0..new.len()).rev() {
-            common[i][j] = if old[i] == new[j] {
-                common[i + 1][j + 1] + 1
+            common[row + j] = if old[i] == new[j] {
+                common[next_row + j + 1] + 1
             } else {
-                common[i + 1][j].max(common[i][j + 1])
+                common[next_row + j].max(common[row + j + 1])
             };
         }
     }
@@ -2153,7 +2191,9 @@ fn diff_lines(previous: &str, current: &str, mode: DiffMode) -> String {
         if i < old.len() && j < new.len() && old[i] == new[j] {
             i += 1;
             j += 1;
-        } else if i < old.len() && (j == new.len() || common[i + 1][j] >= common[i][j + 1]) {
+        } else if i < old.len()
+            && (j == new.len() || common[(i + 1) * stride + j] >= common[i * stride + j + 1])
+        {
             if mode == DiffMode::AddedAndRemoved {
                 lines.push(format!("-{}", old[i]));
             }
@@ -5050,6 +5090,24 @@ mod tests {
         );
         assert_eq!(diff_lines("old", "", DiffMode::Added), "");
         assert_eq!(diff_lines("old", "", DiffMode::AddedAndRemoved), "-old");
+        assert_eq!(diff_lines("", "new", DiffMode::Added), "+new");
+        assert_eq!(
+            diff_lines("a\nb\na", "a\na", DiffMode::AddedAndRemoved),
+            "-b"
+        );
+        let base: Vec<String> = (0..4_000).map(|n| format!("line {n}")).collect();
+        let previous = base.join("\n");
+        let mut updated = base;
+        updated[2_000] = "changed".into();
+        let current = updated.join("\n");
+        assert_eq!(
+            diff_lines(&previous, &previous, DiffMode::AddedAndRemoved),
+            ""
+        );
+        assert_eq!(
+            diff_lines(&previous, &current, DiffMode::AddedAndRemoved),
+            "-line 2000\n+changed"
+        );
     }
 
     #[test]
