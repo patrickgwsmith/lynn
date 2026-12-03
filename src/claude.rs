@@ -8,6 +8,76 @@ use std::time::{Duration, Instant};
 const PROMPT: &str = "Answer the Lynn user request supplied on stdin. Use the Lynn session context and inspect project files as needed.";
 
 pub fn run(request: Request<'_>) -> Result<AgentReply, String> {
+    with_token_refresh(request, || run_once(request))
+}
+
+/// Text Claude Code reports when it refreshed its OAuth access token but
+/// could not save it, as happens inside the read-only sandbox.
+const TOKEN_SAVE_FAILURE: &str = "Failed to refresh OAuth token";
+
+/// Runs `attempt`, and if a read-only request failed only because Claude Code
+/// could not save its refreshed login, refreshes the login outside the
+/// sandbox with a tool-less request and retries once.
+fn with_token_refresh(
+    request: Request<'_>,
+    mut attempt: impl FnMut() -> Result<AgentReply, String>,
+) -> Result<AgentReply, String> {
+    match attempt() {
+        Err(error) if needs_token_refresh(request.access, &error) => {
+            refresh_token(&request).map_err(|refresh| format!("{error} ({refresh})"))?;
+            attempt()
+        }
+        result => result,
+    }
+}
+
+fn needs_token_refresh(access: AgentAccess, error: &str) -> bool {
+    access == AgentAccess::ReadOnly && error.contains(TOKEN_SAVE_FAILURE)
+}
+
+/// An unsandboxed `claude -p` request with no tools, so Claude Code can save
+/// its refreshed login where the read-only sandbox would block it.
+fn refresh_command(request: &Request<'_>) -> Command {
+    let mut command = agent_cli::command("claude", request.user);
+    command.args([
+        "-p",
+        "--restricted",
+        "--strict-mcp-config",
+        "--tools",
+        "",
+        "--no-session-persistence",
+    ]);
+    if let Some(model) = request.model {
+        command.args(["--model", model]);
+    }
+    command
+        .arg("Reply with OK.")
+        .current_dir(request.cwd)
+        .stdin(Stdio::null());
+    command
+}
+
+fn refresh_token(request: &Request<'_>) -> Result<(), String> {
+    let output = refresh_command(request)
+        .output()
+        .map_err(|error| format!("login refresh: claude: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let detail = if stderr.trim().is_empty() {
+        stdout.trim()
+    } else {
+        stderr.trim()
+    };
+    Err(format!(
+        "login refresh failed: {}",
+        cli_error(output.status, detail, None)
+    ))
+}
+
+fn run_once(request: Request<'_>) -> Result<AgentReply, String> {
     let Request {
         task,
         cwd,
@@ -82,6 +152,13 @@ fn request_command(
 pub fn run_live(
     request: Request<'_>,
     mut progress: impl FnMut(String),
+) -> Result<AgentReply, String> {
+    with_token_refresh(request, || run_live_once(request, &mut progress))
+}
+
+fn run_live_once(
+    request: Request<'_>,
+    progress: &mut impl FnMut(String),
 ) -> Result<AgentReply, String> {
     let Request {
         task,
@@ -342,6 +419,49 @@ mod tests {
         assert_eq!(command.get_args().count(), 0);
     }
     use super::parse_result;
+
+    #[test]
+    fn only_read_only_token_save_failures_refresh_and_retry() {
+        use crate::agent_cli::{AgentUser, Request};
+        use crate::session::AgentAccess;
+        use std::cell::Cell;
+
+        let error =
+            "claude exit status: 1: Failed to refresh OAuth token: can't save to the Keychain.";
+        assert!(super::needs_token_refresh(AgentAccess::ReadOnly, error));
+        assert!(!super::needs_token_refresh(AgentAccess::ReadWrite, error));
+        assert!(!super::needs_token_refresh(
+            AgentAccess::ReadOnly,
+            "claude exit status: 1: rate limited"
+        ));
+
+        let request = Request {
+            task: "t",
+            cwd: std::path::Path::new("."),
+            context: "",
+            model: Some("opus"),
+            access: AgentAccess::ReadOnly,
+            user: AgentUser::Current,
+            effort: ReasoningEffort::Default,
+        };
+        let command = super::refresh_command(&request);
+        assert_eq!(command.get_program(), "claude");
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(
+            args[args.iter().position(|arg| *arg == "--tools").unwrap() + 1],
+            ""
+        );
+        assert!(args.windows(2).any(|pair| pair == ["--model", "opus"]));
+
+        // Errors that are not token-save failures are returned without a retry.
+        let attempts = Cell::new(0);
+        let result = super::with_token_refresh(request, || {
+            attempts.set(attempts.get() + 1);
+            Err("claude exit status: 1: rate limited".to_owned())
+        });
+        assert_eq!(result.unwrap_err(), "claude exit status: 1: rate limited");
+        assert_eq!(attempts.get(), 1);
+    }
 
     #[test]
     fn result_errors_are_not_shown_as_answers() {
