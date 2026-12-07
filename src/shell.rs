@@ -125,6 +125,9 @@ fn lex(input: &str, last_status: i32) -> Result<Vec<Token>, String> {
                 started = true;
                 literal = true;
             }
+            '\\' if chars.peek() == Some(&'\n') => {
+                chars.next();
+            }
             '\\' => {
                 word.push(chars.next().ok_or("trailing escape")?);
                 started = true;
@@ -1163,5 +1166,25 @@ mod tests {
         assert!(parse("echo |", 0).is_err());
         assert!(parse("cat >", 0).is_err());
         assert!(parse("echo 'unfinished", 0).is_err());
+    }
+    #[test]
+    fn backslash_newline_continues_the_line() {
+        let words = |input| {
+            lex(input, 0)
+                .unwrap()
+                .into_iter()
+                .map(|token| match token {
+                    Token::Word(word) => word,
+                    other => panic!("unexpected token {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            words("survey a.com \\\n  b.com"),
+            ["survey", "a.com", "b.com"]
+        );
+        assert_eq!(words("survey a.com\\\nb.com"), ["survey", "a.comb.com"]);
+        assert_eq!(words("echo \\\n"), ["echo"]);
+        assert_eq!(words("echo \\\\ x"), ["echo", "\\", "x"]);
     }
 }
