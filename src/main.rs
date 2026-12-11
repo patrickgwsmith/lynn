@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SendError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use terminal::ReadResult;
 
 const MAX_IMPLICIT_WATCH_CONTEXT_BYTES: usize = 16 * 1024;
@@ -47,6 +47,8 @@ struct AgentUpdate {
     result: Result<AgentReply, String>,
     /// How long the agent ran, not counting time queued.
     elapsed: Duration,
+    /// When the agent started running, after any time queued.
+    started_at: SystemTime,
 }
 
 struct QueuedAgent {
@@ -204,6 +206,47 @@ fn render_agent_with_models(
     }
 }
 
+/// A wall-clock time in the local zone, such as `2026-12-11T14:03:22+11:00`,
+/// so agents can tell when requests were made and answered.
+fn format_local_time(time: SystemTime) -> String {
+    let seconds = match time.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(since) => since.as_secs() as libc::time_t,
+        Err(_) => 0,
+    };
+    // SAFETY: `localtime_r` only writes to the `tm` it is given.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&seconds, &mut tm) }.is_null() {
+        return format!("@{seconds}");
+    }
+    let offset = tm.tm_gmtoff / 60;
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{}{:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec,
+        if offset < 0 { '-' } else { '+' },
+        offset.abs() / 60,
+        offset.abs() % 60
+    )
+}
+
+/// `, started …, finished …` for an agent response's context line, or
+/// nothing when its run wasn't timed.
+fn response_times(started_at: Option<SystemTime>, elapsed: Option<Duration>) -> String {
+    match (started_at, elapsed) {
+        (Some(started_at), Some(elapsed)) => format!(
+            ", started {}, finished {}",
+            format_local_time(started_at),
+            format_local_time(started_at + elapsed)
+        ),
+        (Some(started_at), None) => format!(", started {}", format_local_time(started_at)),
+        _ => String::new(),
+    }
+}
+
 /// A response time such as `0.8s`, `12.4s` or `3m 05s`.
 fn format_elapsed(elapsed: Duration) -> String {
     let seconds = elapsed.as_secs_f64();
@@ -256,7 +299,7 @@ fn render_session_agent(
     };
     let prompt = format!(
         "{}{input}",
-        expanded_prompt_prefix(&label, sent_at.elapsed())
+        expanded_prompt_prefix(&label, sent_at.elapsed().unwrap_or_default())
     );
     format!("{}\n{result}", emphasize_prompt(&prompt, output_color()))
 }
@@ -335,8 +378,14 @@ fn expanded_agent_results(session: &mut Session) -> Vec<String> {
                 input,
                 status,
                 ran_at,
+                ..
             } => {
-                results.push(replayed_command(input, *status, ran_at.elapsed(), color));
+                results.push(replayed_command(
+                    input,
+                    *status,
+                    ran_at.elapsed().unwrap_or_default(),
+                    color,
+                ));
             }
             Event::Comment { id, text } => {
                 results.push(dim(&format!("note#{id}: {text}"), color));
@@ -465,7 +514,9 @@ fn pending_agent_statuses_with_width(
                 if let Some(input) = request_input(session, id) {
                     let sent_at = request_sent_at(session, id).filter(|_| expanded);
                     let prefix = match sent_at {
-                        Some(sent_at) => expanded_prompt_prefix(&label, sent_at.elapsed()),
+                        Some(sent_at) => {
+                            expanded_prompt_prefix(&label, sent_at.elapsed().unwrap_or_default())
+                        }
                         None => format!("{label} prompt: "),
                     };
                     let input = if expanded {
@@ -539,7 +590,7 @@ fn program_status_records(session: &Session, workers: &Workers) -> program_statu
     records
 }
 
-fn request_sent_at(session: &Session, id: usize) -> Option<Instant> {
+fn request_sent_at(session: &Session, id: usize) -> Option<SystemTime> {
     session.events.iter().find_map(|event| match event {
         Event::AgentRequest {
             id: request_id,
@@ -1126,7 +1177,7 @@ fn handle(
                     return None;
                 }
             };
-            let ran_at = Instant::now();
+            let ran_at = SystemTime::now();
             let outcome = if inline::shell_substitution(&resolved) {
                 shell::execute_substitution_shell(&resolved).map(Outcome::Status)
             } else {
@@ -1154,10 +1205,16 @@ fn handle(
                 input: command.into(),
                 status,
                 ran_at,
+                finished_at: SystemTime::now(),
             });
         }
         Input::InteractiveShell(program) => {
-            let ran_at = Instant::now();
+            // Like `opus!`, `bash!` takes its turn after earlier `!` requests
+            // and keeps later ones from starting until it exits.
+            wait_for_writers(&format!("{program}!"), session, workers);
+            let write_gate = Arc::clone(&workers.write_gate);
+            let _guard = write_gate.lock().unwrap_or_else(|error| error.into_inner());
+            let ran_at = SystemTime::now();
             let status = match shell::enter_interactive(program) {
                 Ok(status) => status,
                 Err(error) => {
@@ -1170,6 +1227,7 @@ fn handle(
                 input: format!("{program}!"),
                 status,
                 ran_at,
+                finished_at: SystemTime::now(),
             });
         }
         Input::HostShell {
@@ -1177,7 +1235,12 @@ fn handle(
             command,
             execution,
         } => {
-            let ran_at = Instant::now();
+            let write_gate = Arc::clone(&workers.write_gate);
+            let _guard = (execution == shell::ShellExecution::CurrentUser).then(|| {
+                wait_for_writers(&format!("{program}!"), session, workers);
+                write_gate.lock().unwrap_or_else(|error| error.into_inner())
+            });
+            let ran_at = SystemTime::now();
             let status = match shell::execute_host_shell(program, command, execution) {
                 Ok(status) => status,
                 Err(error) => {
@@ -1190,6 +1253,7 @@ fn handle(
                 input: format!("{program}{} {command}", execution.suffix()),
                 status,
                 ran_at,
+                finished_at: SystemTime::now(),
             });
         }
         Input::Comment(comment) => {
@@ -1369,7 +1433,7 @@ fn handle(
             effort,
         } => {
             if access == AgentAccess::ReadWrite {
-                wait_for_writers(session, workers);
+                wait_for_writers("the interactive agent", session, workers);
                 let write_gate = Arc::clone(&workers.write_gate);
                 let _guard = write_gate.lock().unwrap_or_else(|error| error.into_inner());
                 start_interactive_agent(model, access, effort, session);
@@ -1542,7 +1606,7 @@ fn start_interactive_agent(
         access.description()
     );
     let _ = io::stdout().flush();
-    let ran_at = Instant::now();
+    let ran_at = SystemTime::now();
     let status = match interactive_agent(
         model,
         session.pi_model.as_deref(),
@@ -1561,6 +1625,7 @@ fn start_interactive_agent(
         input: selector,
         status,
         ran_at,
+        finished_at: SystemTime::now(),
     });
 }
 
@@ -1592,14 +1657,16 @@ fn resolve_inline(
                 let references = ready_references(task, session, workers)?;
                 let id = workers.next_result_id();
                 let label = AgentLabel::new(model, AgentAccess::ReadOnly, id);
+                let sent_at = SystemTime::now();
                 let mut context =
                     session_context_filtered(session, &references.ids, None, &session.cwd);
                 context.push_str(&format!(
-                    "request ({label}, read-only, current user): {task}\n"
+                    "request ({label}, read-only, current user, sent {}): {task}\n",
+                    format_local_time(sent_at)
                 ));
                 context.push_str(&references.text);
                 session.events.push(Event::AgentRequest {
-                    sent_at: Instant::now(),
+                    sent_at,
                     id,
                     input: task.to_owned(),
                     access: AgentAccess::ReadOnly,
@@ -1617,6 +1684,7 @@ fn resolve_inline(
                 );
                 let _ = io::stdout().flush();
                 let started = Instant::now();
+                let started_at = SystemTime::now();
                 let answer = run_agent(
                     agent_model,
                     agent_cli::Request {
@@ -1643,6 +1711,7 @@ fn resolve_inline(
                     text: answer.text.clone(),
                     model_info: answer.model_info,
                     elapsed: Some(started.elapsed()),
+                    started_at: Some(started_at),
                 });
                 println!(
                     "{}",
@@ -1709,7 +1778,7 @@ fn start_agents(request: AgentTask<'_>, session: &mut Session, workers: &mut Wor
             .then(|| session.pi_model.clone())
             .flatten();
         session.events.push(Event::AgentRequest {
-            sent_at: Instant::now(),
+            sent_at: SystemTime::now(),
             id,
             input: task.into(),
             access: options.access,
@@ -1787,7 +1856,9 @@ fn queued_behind_status(request: &QueuedAgent, predecessor: usize, session: &Ses
     format!("{}: waiting for {predecessor}", request.label())
 }
 
-fn wait_for_writers(session: &mut Session, workers: &mut Workers) {
+/// Blocks until no `!` request is running or queued, so `what` (such as
+/// `bash!`) runs after the writes requested before it.
+fn wait_for_writers(what: &str, session: &mut Session, workers: &mut Workers) {
     let mut announced_wait = false;
     while workers.running_writer.is_some()
         || workers
@@ -1796,7 +1867,7 @@ fn wait_for_writers(session: &mut Session, workers: &mut Workers) {
             .any(|request| request.options.access == AgentAccess::ReadWrite)
     {
         if !announced_wait {
-            println!("[waiting for mutating requests before opening the interactive agent]");
+            println!("[waiting for mutating requests before running {what}]");
             let _ = io::stdout().flush();
             announced_wait = true;
         }
@@ -1853,6 +1924,7 @@ fn launch_agent(
         };
         let progress_tx = tx.clone();
         let started = Instant::now();
+        let started_at = SystemTime::now();
         let result = run_agent(
             model,
             agent_cli::Request {
@@ -1876,6 +1948,7 @@ fn launch_agent(
             access: options.access,
             result,
             elapsed: started.elapsed(),
+            started_at,
         }));
     });
 }
@@ -1926,8 +1999,11 @@ fn agent_context(
         AgentUser::Current => "current user",
         AgentUser::Staffer => "staffer",
     };
+    let sent = request_sent_at(session, request.id)
+        .map(|sent_at| format!(", sent {}", format_local_time(sent_at)))
+        .unwrap_or_default();
     context.push_str(&format!(
-        "request ({}, {}, {username}): {}\n",
+        "request ({}, {}, {username}{sent}): {}\n",
         request.label(),
         request.options.access.description(),
         request.task
@@ -2460,9 +2536,16 @@ fn session_context_filtered(
         _ => true,
     }) {
         match event {
-            Event::Command { input, status, .. } => {
-                context.push_str(&format!("command: {input} (exit {status})\n"))
-            }
+            Event::Command {
+                input,
+                status,
+                ran_at,
+                finished_at,
+            } => context.push_str(&format!(
+                "command (started {}, finished {}): {input} (exit {status})\n",
+                format_local_time(*ran_at),
+                format_local_time(*finished_at)
+            )),
             Event::Comment { id, text } => context.push_str(&format!("comment (#{id}): {text}\n")),
             Event::AgentRequest {
                 id,
@@ -2470,24 +2553,34 @@ fn session_context_filtered(
                 access,
                 user,
                 model,
+                sent_at,
                 ..
             } => context.push_str(&format!(
-                "request ({}, {}{}): {input}\n",
+                "request ({}, {}{}, sent {}): {input}\n",
                 AgentLabel::new(model.as_deref().unwrap_or("default"), *access, *id)
                     .in_session(session),
                 access.description(),
                 match user {
                     AgentUser::Current => "",
                     AgentUser::Staffer => ", staffer",
-                }
+                },
+                format_local_time(*sent_at)
             )),
             Event::AgentResponse {
-                id, model, text, ..
+                id,
+                model,
+                text,
+                elapsed,
+                started_at,
+                ..
             } => {
                 let label = agent_label_by_id(session, *id)
                     .map(|label| AgentLabel { model, ..label }.to_string())
                     .unwrap_or_else(|| format!("{model}#{id}"));
-                context.push_str(&format!("response ({label}): {text}\n"))
+                context.push_str(&format!(
+                    "response ({label}{}): {text}\n",
+                    response_times(*started_at, *elapsed)
+                ))
             }
             Event::Resource { id, resource } => {
                 // Show an HTML page's text, not its markup: inline CSS and
@@ -3261,6 +3354,7 @@ fn format_update(update: AgentUpdate, session: &mut Session, workers: &mut Worke
                 text: reply.text,
                 model_info: reply.model_info,
                 elapsed: Some(update.elapsed),
+                started_at: Some(update.started_at),
             });
             line
         }
@@ -3334,6 +3428,7 @@ fn resume_queued_agents(session: &Session, workers: &mut Workers) {
                 let request = workers.queued_agents.remove(&id).unwrap();
                 let _ = workers.worker_tx.send(WorkerUpdate::Agent(AgentUpdate {
                     elapsed: Duration::ZERO,
+                    started_at: SystemTime::now(),
                     id,
                     model: request.model.name().to_owned(),
                     access: request.options.access,
@@ -3348,7 +3443,7 @@ fn resume_queued_agents(session: &Session, workers: &mut Workers) {
 mod tests {
     use super::{
         agent_context, agent_response, agent_response_by_id, diff_lines, emphasize_prompt,
-        expanded_agent_results, format_elapsed, format_update, highlight_answer,
+        expanded_agent_results, format_elapsed, format_local_time, format_update, highlight_answer,
         latest_agent_response, prompt, ready_references, render_agent, render_session_agent,
         reset_state, resolve_references, session_context, shortened_path, start_agents,
         AgentDisplay, AgentLabel, AgentUpdate, PromptLine, ReferenceResolution, Styling, Workers,
@@ -3360,7 +3455,7 @@ mod tests {
     };
     use crate::terminal::Terminal;
     use std::path::Path;
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, SystemTime};
 
     fn note(id: usize, text: &str) -> Event {
         Event::Comment {
@@ -3392,13 +3487,26 @@ mod tests {
     }
 
     #[test]
+    fn local_times_include_date_and_utc_offset() {
+        let text = format_local_time(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000));
+        // 2027-01-15T08:00:00Z, shifted into whatever zone the test runs in.
+        assert_eq!(text.len(), "2027-01-15T08:00:00+00:00".len(), "{text}");
+        assert!(text.starts_with("2027-01-1"), "{text}");
+        assert_eq!(&text[10..11], "T");
+        assert!(matches!(&text[19..20], "+" | "-"), "{text}");
+        assert_eq!(&text[16..19], ":00", "{text}");
+    }
+
+    #[test]
     fn conversation_context_retains_early_instructions_and_large_replies() {
         let mut session = Session::new().unwrap();
         session
             .events
             .push(note(90, "Always preserve the existing CLI syntax"));
+        let sent_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let started_at = sent_at + Duration::from_secs(3);
         session.events.push(Event::AgentRequest {
-            sent_at: Instant::now(),
+            sent_at,
             id: 1,
             input: "Keep mutating agents serial across all models".into(),
             access: AgentAccess::ReadWrite,
@@ -3417,13 +3525,15 @@ mod tests {
             model: "opus".into(),
             text: reply.clone(),
             model_info: None,
-            elapsed: None,
+            elapsed: Some(Duration::from_secs(125)),
+            started_at: Some(started_at),
         });
         for number in 0..100 {
             session.events.push(Event::Command {
                 input: format!("command-{number}"),
                 status: 0,
-                ran_at: Instant::now(),
+                ran_at: sent_at + Duration::from_secs(200 + number),
+                finished_at: sent_at + Duration::from_secs(201 + number),
             });
         }
         session.events.push(note(91, "Latest instruction"));
@@ -3434,12 +3544,25 @@ mod tests {
         let context = session_context(&session);
         assert!(context.starts_with(&format!("cwd: {}\n", session.cwd.display())));
         assert!(context.contains("comment (#90): Always preserve the existing CLI syntax\n"));
-        assert!(context.contains(
-            "request (opus!#1, read-write): Keep mutating agents serial across all models\n"
-        ));
-        assert!(context.contains(&format!("response (opus!#1): {reply}\n")));
-        assert!(context.contains("command: command-0 (exit 0)\n"));
-        assert!(context.contains("command: command-99 (exit 0)\n"));
+        assert!(context.contains(&format!(
+            "request (opus!#1, read-write, sent {}): Keep mutating agents serial across all models\n",
+            format_local_time(sent_at)
+        )));
+        assert!(context.contains(&format!(
+            "response (opus!#1, started {}, finished {}): {reply}\n",
+            format_local_time(started_at),
+            format_local_time(started_at + Duration::from_secs(125))
+        )));
+        assert!(context.contains(&format!(
+            "command (started {}, finished {}): command-0 (exit 0)\n",
+            format_local_time(sent_at + Duration::from_secs(200)),
+            format_local_time(sent_at + Duration::from_secs(201))
+        )));
+        assert!(context.contains(&format!(
+            "command (started {}, finished {}): command-99 (exit 0)\n",
+            format_local_time(sent_at + Duration::from_secs(299)),
+            format_local_time(sent_at + Duration::from_secs(300))
+        )));
         assert!(context
             .ends_with("comment (#91): Latest instruction\ntodo: - [ ] Validate cancellation\n"));
         assert!(
@@ -3586,7 +3709,7 @@ mod tests {
             (5, "sol", "Update the tests", "sol!#5: waiting for opus!#4"),
         ] {
             session.events.push(Event::AgentRequest {
-                sent_at: Instant::now(),
+                sent_at: SystemTime::now(),
                 id,
                 input: input.into(),
                 access: AgentAccess::ReadWrite,
@@ -3640,7 +3763,7 @@ mod tests {
         let mut session = Session::new().unwrap();
         let mut workers = Workers::new(false);
         session.events.push(Event::AgentRequest {
-            sent_at: Instant::now(),
+            sent_at: SystemTime::now(),
             id: 4,
             input: "Implement cancellation\nPreserve existing labels".into(),
             access: AgentAccess::ReadWrite,
@@ -3682,7 +3805,7 @@ mod tests {
             (6, "Explain the queue", AgentAccess::ReadOnly),
         ] {
             session.events.push(Event::AgentRequest {
-                sent_at: Instant::now(),
+                sent_at: SystemTime::now(),
                 id,
                 input: input.into(),
                 access,
@@ -3797,6 +3920,7 @@ mod tests {
                 access: AgentAccess::ReadWrite,
                 result: Err("stopped".into()),
                 elapsed: Duration::ZERO,
+                started_at: SystemTime::now(),
             },
             &mut session,
             &mut workers,
@@ -3849,7 +3973,7 @@ mod tests {
         workers.pending_agents.insert(1, "opus!#1: …".into());
         workers.active_agents = 1;
         session.events.push(Event::AgentRequest {
-            sent_at: Instant::now(),
+            sent_at: SystemTime::now(),
             id: 1,
             input: "first change".into(),
             access: AgentAccess::ReadWrite,
@@ -3912,7 +4036,7 @@ mod tests {
         workers.active_agents = 1;
         for (id, user) in [(1, AgentUser::Current), (2, AgentUser::Staffer)] {
             session.events.push(Event::AgentRequest {
-                sent_at: Instant::now(),
+                sent_at: SystemTime::now(),
                 id,
                 input: "inspect".into(),
                 access: AgentAccess::ReadOnly,
@@ -3928,6 +4052,7 @@ mod tests {
                 text: "Shall I go ahead?".into(),
                 model_info: None,
                 elapsed: None,
+                started_at: None,
             });
         }
         super::reply_yes(
@@ -3944,10 +4069,20 @@ mod tests {
         );
         assert_eq!(workers.queued_agents[&3].options.user, AgentUser::Staffer);
         assert_eq!(workers.queued_agents[&4].options.user, AgentUser::Current);
-        assert!(
-            session_context(&session).contains("request (opus!#3, read-write, staffer): yes #2\n")
-        );
-        assert!(session_context(&session).contains("request (opus!#4, read-write): yes #1\n"));
+        let context = session_context(&session);
+        let request_line = |prefix: &str| {
+            context
+                .lines()
+                .find(|line| line.starts_with(prefix))
+                .unwrap_or_else(|| panic!("no line starting {prefix:?} in {context}"))
+                .to_owned()
+        };
+        let staffer = request_line("request (opus!#3, ");
+        assert!(staffer.starts_with("request (opus!#3, read-write, staffer, sent "));
+        assert!(staffer.ends_with("): yes #2"));
+        let current = request_line("request (opus!#4, ");
+        assert!(current.starts_with("request (opus!#4, read-write, sent "));
+        assert!(current.ends_with("): yes #1"));
     }
 
     #[test]
@@ -3958,7 +4093,7 @@ mod tests {
         workers.pending_agents.insert(1, "opus?#1: …".into());
         workers.active_agents = 1;
         session.events.push(Event::AgentRequest {
-            sent_at: Instant::now(),
+            sent_at: SystemTime::now(),
             id: 1,
             input: "research".into(),
             access: AgentAccess::ReadOnly,
@@ -4000,7 +4135,7 @@ mod tests {
         workers.pending_agents.insert(1, "opus!#1: …".into());
         workers.active_agents = 1;
         session.events.push(Event::AgentRequest {
-            sent_at: Instant::now(),
+            sent_at: SystemTime::now(),
             id: 1,
             input: "first change".into(),
             access: AgentAccess::ReadWrite,
@@ -4027,6 +4162,7 @@ mod tests {
         format_update(
             AgentUpdate {
                 elapsed: Duration::ZERO,
+                started_at: SystemTime::now(),
                 id: 1,
                 model: "opus".into(),
                 access: AgentAccess::ReadWrite,
@@ -4065,7 +4201,7 @@ mod tests {
         workers.pending_agents.insert(1, "opus!#1: …".into());
         workers.active_agents = 1;
         session.events.push(Event::AgentRequest {
-            sent_at: Instant::now(),
+            sent_at: SystemTime::now(),
             id: 1,
             input: "first change".into(),
             access: AgentAccess::ReadWrite,
@@ -4101,6 +4237,7 @@ mod tests {
         format_update(
             AgentUpdate {
                 elapsed: Duration::ZERO,
+                started_at: SystemTime::now(),
                 id: 1,
                 model: "opus".into(),
                 access: AgentAccess::ReadWrite,
@@ -4133,7 +4270,7 @@ mod tests {
         let mut session = Session::new().unwrap();
         let mut workers = Workers::new(false);
         session.events.push(Event::AgentRequest {
-            sent_at: Instant::now(),
+            sent_at: SystemTime::now(),
             id: 7,
             input: "inspect".into(),
             access: AgentAccess::ReadOnly,
@@ -4149,6 +4286,7 @@ mod tests {
             text: "answer without a newline".into(),
             model_info: None,
             elapsed: None,
+            started_at: None,
         });
         session.events.push(Event::HttpHead {
             id: 12,
@@ -4192,7 +4330,7 @@ mod tests {
         let mut session = Session::new().unwrap();
         let mut workers = Workers::new(false);
         session.events.push(Event::AgentRequest {
-            sent_at: Instant::now(),
+            sent_at: SystemTime::now(),
             id: 7,
             input: "inspect".into(),
             access: AgentAccess::ReadOnly,
@@ -4209,6 +4347,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
             tx.send(super::WorkerUpdate::Agent(AgentUpdate {
                 elapsed: Duration::ZERO,
+                started_at: SystemTime::now(),
                 id: 7,
                 model: "opus".into(),
                 access: AgentAccess::ReadOnly,
@@ -4223,7 +4362,7 @@ mod tests {
         assert!(workers.pending_agents.is_empty());
 
         session.events.push(Event::AgentRequest {
-            sent_at: Instant::now(),
+            sent_at: SystemTime::now(),
             id: 8,
             input: "inspect".into(),
             access: AgentAccess::ReadOnly,
@@ -4239,6 +4378,7 @@ mod tests {
             .worker_tx
             .send(super::WorkerUpdate::Agent(AgentUpdate {
                 elapsed: Duration::ZERO,
+                started_at: SystemTime::now(),
                 id: 8,
                 model: "luna".into(),
                 access: AgentAccess::ReadOnly,
@@ -4281,7 +4421,7 @@ mod tests {
     fn streamed_result_keeps_selector_in_final_and_recall() {
         let mut session = Session::new().unwrap();
         session.events.push(Event::AgentRequest {
-            sent_at: Instant::now(),
+            sent_at: SystemTime::now(),
             id: 1,
             input: "Update the README".into(),
             access: AgentAccess::ReadWrite,
@@ -4295,6 +4435,7 @@ mod tests {
         let final_line = format_update(
             AgentUpdate {
                 elapsed: Duration::ZERO,
+                started_at: SystemTime::now(),
                 id: 1,
                 model: "opus".into(),
                 access: AgentAccess::ReadWrite,
@@ -4319,7 +4460,7 @@ mod tests {
     fn reported_model_is_shown_only_in_down_expansion() {
         let mut session = Session::new().unwrap();
         session.events.push(Event::AgentRequest {
-            sent_at: Instant::now(),
+            sent_at: SystemTime::now(),
             id: 1,
             input: "Inspect this".into(),
             access: AgentAccess::ReadOnly,
@@ -4333,6 +4474,7 @@ mod tests {
         let line = format_update(
             AgentUpdate {
                 elapsed: Duration::ZERO,
+                started_at: SystemTime::now(),
                 id: 1,
                 model: "opus".into(),
                 access: AgentAccess::ReadOnly,
@@ -4364,7 +4506,7 @@ mod tests {
     fn codex_requested_model_is_labeled_as_unverified_on_expansion() {
         let mut session = Session::new().unwrap();
         session.events.push(Event::AgentRequest {
-            sent_at: Instant::now(),
+            sent_at: SystemTime::now(),
             id: 1,
             input: "Inspect this".into(),
             access: AgentAccess::ReadOnly,
@@ -4378,6 +4520,7 @@ mod tests {
         let line = format_update(
             AgentUpdate {
                 elapsed: Duration::from_millis(12_400),
+                started_at: SystemTime::now(),
                 id: 1,
                 model: "luna".into(),
                 access: AgentAccess::ReadOnly,
@@ -4443,6 +4586,7 @@ mod tests {
         assert!(old_sender
             .send(super::WorkerUpdate::Agent(super::AgentUpdate {
                 elapsed: Duration::ZERO,
+                started_at: SystemTime::now(),
                 id: 1,
                 model: "codex".into(),
                 access: AgentAccess::ReadOnly,
@@ -4533,7 +4677,7 @@ mod tests {
     fn down_expands_existing_results_without_changing_future_updates() {
         let mut session = Session::new().unwrap();
         session.events.push(Event::AgentRequest {
-            sent_at: Instant::now(),
+            sent_at: SystemTime::now(),
             id: 1,
             input: "Inspect the parser".into(),
             access: AgentAccess::ReadOnly,
@@ -4549,6 +4693,7 @@ mod tests {
             text: "Looks sound".into(),
             model_info: None,
             elapsed: None,
+            started_at: None,
         });
         session.detail = DisplayDetail::Expanded;
         assert_eq!(
@@ -4558,7 +4703,7 @@ mod tests {
         assert!(expanded_agent_results(&mut session).is_empty());
 
         session.events.push(Event::AgentRequest {
-            sent_at: Instant::now(),
+            sent_at: SystemTime::now(),
             id: 2,
             input: "Check the tests".into(),
             access: AgentAccess::ReadOnly,
@@ -4572,6 +4717,7 @@ mod tests {
         let output = format_update(
             AgentUpdate {
                 elapsed: Duration::ZERO,
+                started_at: SystemTime::now(),
                 id: 2,
                 model: "luna".into(),
                 access: AgentAccess::ReadOnly,
@@ -4602,10 +4748,11 @@ mod tests {
         session.events.push(Event::Command {
             input: "ls -d src".into(),
             status: 0,
-            ran_at: Instant::now() - Duration::from_secs(18 * 60 + 5),
+            ran_at: SystemTime::now() - Duration::from_secs(18 * 60 + 5),
+            finished_at: SystemTime::now(),
         });
         session.events.push(Event::AgentRequest {
-            sent_at: Instant::now(),
+            sent_at: SystemTime::now(),
             id: 1,
             input: "Inspect the parser".into(),
             access: AgentAccess::ReadOnly,
@@ -4618,7 +4765,8 @@ mod tests {
         session.events.push(Event::Command {
             input: "false".into(),
             status: 1,
-            ran_at: Instant::now() - Duration::from_secs(125 * 60),
+            ran_at: SystemTime::now() - Duration::from_secs(125 * 60),
+            finished_at: SystemTime::now(),
         });
         session.events.push(Event::Comment {
             id: 2,
@@ -4632,11 +4780,13 @@ mod tests {
             text: "Looks sound".into(),
             model_info: None,
             elapsed: None,
+            started_at: None,
         });
         session.events.push(Event::Command {
             input: "git status".into(),
             status: 0,
-            ran_at: Instant::now(),
+            ran_at: SystemTime::now(),
+            finished_at: SystemTime::now(),
         });
         assert_eq!(
             expanded_agent_results(&mut session),
@@ -4652,7 +4802,8 @@ mod tests {
         session.events.push(Event::Command {
             input: "cargo test".into(),
             status: 0,
-            ran_at: Instant::now(),
+            ran_at: SystemTime::now(),
+            finished_at: SystemTime::now(),
         });
         assert!(expanded_agent_results(&mut session).is_empty());
     }
@@ -4661,7 +4812,7 @@ mod tests {
     fn reasoning_result_keeps_its_suffix_when_recalled() {
         let mut session = Session::new().unwrap();
         session.events.push(Event::AgentRequest {
-            sent_at: Instant::now(),
+            sent_at: SystemTime::now(),
             id: 3,
             input: "Inspect this".into(),
             access: AgentAccess::ReadOnly,
@@ -4676,6 +4827,7 @@ mod tests {
             format_update(
                 AgentUpdate {
                     elapsed: Duration::ZERO,
+                    started_at: SystemTime::now(),
                     id: 3,
                     model: "opus".into(),
                     access: AgentAccess::ReadOnly,
@@ -4725,7 +4877,7 @@ mod tests {
         let mut session = Session::new().unwrap();
         let workers = Workers::new(false);
         session.events.push(Event::AgentRequest {
-            sent_at: Instant::now(),
+            sent_at: SystemTime::now(),
             id: 3,
             input: "inspect".into(),
             access: AgentAccess::ReadOnly,
@@ -4741,6 +4893,7 @@ mod tests {
             text: "the full\nmultiline finding".into(),
             model_info: None,
             elapsed: None,
+            started_at: None,
         });
         for _ in 0..25 {
             session.events.push(note(90, "later context"));
@@ -4759,7 +4912,7 @@ mod tests {
             "\nReferenced reply codex?#3:\nthe full\nmultiline finding\n"
         );
         session.events.push(Event::AgentRequest {
-            sent_at: Instant::now(),
+            sent_at: SystemTime::now(),
             id: 4,
             input: "edit".into(),
             access: AgentAccess::ReadWrite,
@@ -4775,6 +4928,7 @@ mod tests {
             text: "changed the file".into(),
             model_info: None,
             elapsed: None,
+            started_at: None,
         });
         assert_eq!(
             ready_references("check opus!#4", &session, &workers)
@@ -4805,7 +4959,7 @@ mod tests {
         let mut session = Session::new().unwrap();
         assert_eq!(latest_agent_response(&session), None);
         session.events.push(Event::AgentRequest {
-            sent_at: Instant::now(),
+            sent_at: SystemTime::now(),
             id: 1,
             input: "first".into(),
             access: AgentAccess::ReadOnly,
@@ -4816,7 +4970,7 @@ mod tests {
             pi_model: None,
         });
         session.events.push(Event::AgentRequest {
-            sent_at: Instant::now(),
+            sent_at: SystemTime::now(),
             id: 2,
             input: "second".into(),
             access: AgentAccess::ReadWrite,
@@ -4832,6 +4986,7 @@ mod tests {
             text: "second finished first".into(),
             model_info: None,
             elapsed: None,
+            started_at: None,
         });
         assert_eq!(
             latest_agent_response(&session),
@@ -4846,6 +5001,7 @@ mod tests {
             text: "first finished last".into(),
             model_info: None,
             elapsed: None,
+            started_at: None,
         });
         assert_eq!(
             latest_agent_response(&session),
@@ -4861,7 +5017,7 @@ mod tests {
         let mut session = Session::new().unwrap();
         let mut workers = Workers::new(false);
         session.events.push(Event::AgentRequest {
-            sent_at: Instant::now(),
+            sent_at: SystemTime::now(),
             id: 3,
             input: "inspect".into(),
             access: AgentAccess::ReadOnly,
@@ -4898,7 +5054,7 @@ mod tests {
         workers.active_agents = 1;
         workers.pending_agents.insert(2, "sol?#2: …".into());
         session.events.push(Event::AgentRequest {
-            sent_at: Instant::now(),
+            sent_at: SystemTime::now(),
             id: 2,
             input: "inspect".into(),
             access: AgentAccess::ReadOnly,
@@ -4928,6 +5084,7 @@ mod tests {
         format_update(
             AgentUpdate {
                 elapsed: Duration::ZERO,
+                started_at: SystemTime::now(),
                 id: 2,
                 model: "sol".into(),
                 access: AgentAccess::ReadOnly,
@@ -4950,7 +5107,7 @@ mod tests {
         let mut workers = Workers::new(false);
         for id in [1, 2] {
             session.events.push(Event::AgentRequest {
-                sent_at: Instant::now(),
+                sent_at: SystemTime::now(),
                 id,
                 input: "inspect".into(),
                 access: AgentAccess::ReadOnly,
@@ -4974,6 +5131,7 @@ mod tests {
             text: "first".into(),
             model_info: None,
             elapsed: None,
+            started_at: None,
         });
         assert!(matches!(
             resolve_references(task, &session, &workers).unwrap(),
@@ -4986,6 +5144,7 @@ mod tests {
             text: "second".into(),
             model_info: None,
             elapsed: None,
+            started_at: None,
         });
         assert!(matches!(
             resolve_references(task, &session, &workers).unwrap(),
@@ -5001,7 +5160,7 @@ mod tests {
         let mut workers = Workers::new(false);
         workers.next_agent_id = 3;
         session.events.push(Event::AgentRequest {
-            sent_at: Instant::now(),
+            sent_at: SystemTime::now(),
             id: 2,
             input: "inspect".into(),
             access: AgentAccess::ReadOnly,
@@ -5030,6 +5189,7 @@ mod tests {
             text: "unique reply".into(),
             model_info: None,
             elapsed: None,
+            started_at: None,
         });
         workers.pending_agents.remove(&2);
         let ReferenceResolution::Ready(references) =
@@ -5148,6 +5308,7 @@ mod tests {
             .worker_tx
             .send(super::WorkerUpdate::Agent(AgentUpdate {
                 elapsed: Duration::ZERO,
+                started_at: SystemTime::now(),
                 id: 1,
                 model: "sol".into(),
                 access: AgentAccess::ReadOnly,
@@ -5238,7 +5399,7 @@ mod tests {
         let mut session = Session::new().unwrap();
         let mut workers = Workers::new(false);
         session.events.push(Event::AgentRequest {
-            sent_at: Instant::now(),
+            sent_at: SystemTime::now(),
             id: 4,
             input: "fix\nthe parser".into(),
             access: AgentAccess::ReadWrite,
@@ -5269,6 +5430,7 @@ mod tests {
         format_update(
             AgentUpdate {
                 elapsed: Duration::ZERO,
+                started_at: SystemTime::now(),
                 id: 4,
                 model: "opus".into(),
                 access: AgentAccess::ReadWrite,

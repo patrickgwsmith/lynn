@@ -4,7 +4,7 @@ use crate::shell::ShellExecution;
 use indexmap::IndexMap;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 pub struct Session {
     pub cwd: PathBuf,
@@ -303,8 +303,12 @@ pub enum Event {
     Command {
         input: String,
         status: i32,
-        /// When the command started, for showing how long ago in the ↓ replay.
-        ran_at: Instant,
+        /// When the command started, for showing how long ago in the ↓ replay
+        /// and when in the agent context. Wall-clock time, so it stays right
+        /// across sleep.
+        ran_at: SystemTime,
+        /// When the command finished.
+        finished_at: SystemTime,
     },
     /// A `# note`, numbered like results so `#n` can refer to it.
     Comment {
@@ -322,8 +326,10 @@ pub enum Event {
         output: AgentOutput,
         /// The Pi model the request ran with, from `pi.<model>?`.
         pi_model: Option<String>,
-        /// When the request was sent, for showing how long ago in expanded detail.
-        sent_at: Instant,
+        /// When the request was sent, for showing how long ago in expanded
+        /// detail and when in the agent context. Wall-clock time, so it stays
+        /// right across sleep.
+        sent_at: SystemTime,
     },
     AgentResponse {
         id: usize,
@@ -332,6 +338,8 @@ pub enum Event {
         model_info: Option<ModelInfo>,
         /// How long the agent ran, not counting time queued.
         elapsed: Option<Duration>,
+        /// When the agent started running, after any time queued.
+        started_at: Option<SystemTime>,
     },
     Resource {
         id: usize,
